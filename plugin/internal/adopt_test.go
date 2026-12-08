@@ -4,6 +4,7 @@
 package cloudflare
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -13,6 +14,8 @@ import (
 	"github.com/simple-container-com/api/pkg/api"
 	"github.com/simple-container-com/api/pkg/api/logger"
 	pApi "github.com/simple-container-com/api/pkg/clouds/pulumi/api"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Adopt-on-create for WorkersRoutes — see adopt.go for why this exists.
@@ -163,6 +166,66 @@ func TestAdopt_ListerErrorFallsBackToCreate(t *testing.T) {
 	Expect(m.routeImportIDs()).To(Equal(map[string]string{"api.example.com/*": ""}))
 	// Still only one attempt — a failing lookup must not be retried per route.
 	Expect(calls).To(Equal(1))
+}
+
+// A lookup that was canceled or timed out must fail the registration instead of
+// falling back to "no adoption". The cancellation means the request is being
+// torn down: the route will not reach the engine anyway, and continuing only
+// hides that — the 2026-12-08 base-stack provision logged "context canceled"
+// here, carried on, and its preview planned to delete the worker routes under a
+// green run. See liveRoutes.
+func TestAdopt_ListerCanceledFailsRegistration(t *testing.T) {
+	for name, lookupErr := range map[string]error{
+		"grpc Canceled":         status.Error(codes.Canceled, "context canceled"),
+		"grpc DeadlineExceeded": status.Error(codes.DeadlineExceeded, "context deadline exceeded"),
+		"wrapped grpc Canceled": fmt.Errorf("invoke cloudflare:index/getWorkersRoutes:getWorkersRoutes: %w", status.Error(codes.Canceled, "context canceled")),
+		"context.Canceled":      fmt.Errorf("lookup: %w", context.Canceled),
+		"flattened text":        fmt.Errorf("rpc error: code = Unknown desc = invocation of cloudflare:index/getWorkersRoutes:getWorkersRoutes returned an error: context canceled"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			RegisterTestingT(t)
+
+			calls := 0
+			lister := routeLister(func(ctx *pulumi.Context, zoneID string) ([]cfImpl.GetWorkersRoutesResult, error) {
+				calls++
+				return nil, lookupErr
+			})
+
+			for _, register := range map[string]func(ctx *pulumi.Context, prov *provisioner) error{
+				"NewWorkerScript": func(ctx *pulumi.Context, prov *provisioner) error {
+					_, err := prov.NewWorkerScript(ctx, "my-worker", "api.example.com", "// script")
+					return err
+				},
+				"NewOverrideHeaderRule": func(ctx *pulumi.Context, prov *provisioner) error {
+					_, err := prov.NewOverrideHeaderRule(ctx, api.Stack{Name: "mystack"}, pApi.OverrideHeaderRule{
+						Name:     "myservice",
+						FromHost: "app.example.com",
+						ToHost:   pulumi.String("origin.example.net").ToStringOutput(),
+					})
+					return err
+				},
+			} {
+				calls = 0
+				m := &captureMocks{}
+				var regErr error
+				_ = pulumi.RunErr(func(ctx *pulumi.Context) error {
+					r, err := Registrar(ctx, newRegistrarDescriptor("acct-x", "example.com", nil), pApi.ProvisionParams{Log: logger.New()})
+					if err != nil {
+						return err
+					}
+					prov := r.(*provisioner)
+					prov.listRoutes = lister
+					regErr = register(ctx, prov)
+					return nil
+				}, pulumi.WithMocks("test-project", "test-stack", m))
+
+				Expect(regErr).To(HaveOccurred(), "a canceled route lookup must fail the registration, not fall back to create")
+				Expect(regErr.Error()).To(ContainSubstring("canceled or timed out"))
+				Expect(m.routeImportIDs()).To(BeEmpty(), "no WorkersRoute may be registered after an aborted lookup")
+				Expect(calls).To(Equal(1))
+			}
+		})
+	}
 }
 
 // A route whose live script differs from the one this stack wants is still
