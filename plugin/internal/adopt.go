@@ -4,7 +4,13 @@
 package cloudflare
 
 import (
+	"context"
 	"fmt"
+	"strings"
+
+	"github.com/pkg/errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	cfImpl "github.com/pulumi/pulumi-cloudflare/sdk/v6/go/cloudflare"
 	sdk "github.com/pulumi/pulumi/sdk/v3/go/pulumi"
@@ -115,19 +121,38 @@ func providerRouteLister(provider *cfImpl.Provider) routeLister {
 
 // liveRoutes returns the zone's routes by pattern, looked up once per deploy.
 //
-// A lookup failure is logged and treated as "no routes to adopt" rather than
-// returned: without adoption we are exactly as good, and as bad, as before this
-// code existed, and a missing `Workers Routes Read` scope on the token must not
-// be able to fail a deploy that would otherwise succeed. The warning says what
-// the operator loses.
-func (r *provisioner) liveRoutes(ctx *sdk.Context) map[string]liveRoute {
+// A genuine lookup failure (a token without the `Workers Routes Read` scope, a
+// Cloudflare API error) is logged and treated as "no routes to adopt" rather
+// than returned: without adoption we are exactly as good, and as bad, as before
+// this code existed, and a missing scope must not be able to fail a deploy that
+// would otherwise succeed. The warning says what the operator loses.
+//
+// A lookup that was CANCELED or timed out is different and is returned: it
+// means the request driving this registration is being torn down, so the route
+// (and whatever else this RPC was about to register) will not reach the engine
+// either. Carrying on "without adoption" there only hid the abort. Live-caught
+// 2026-12-08 on alphamind-co/devops base-stack provision (runs 48068860440,
+// 48067985310): sc-plugin-aws closed its peer connection while this RPC was in
+// flight, the lookup failed with "context canceled", the fallback logged a
+// warning and continued, the WorkersRoute never registered, preview planned to
+// delete it, and the run was green.
+func (r *provisioner) liveRoutes(ctx *sdk.Context) (map[string]liveRoute, error) {
 	r.routesOnce.Do(func() {
 		r.routes = map[string]liveRoute{}
 		routes, err := r.listRoutes(ctx, r.zone.ZoneId)
 		if err != nil {
+			if lookupAborted(ctx.Context(), err) {
+				r.routesErr = errors.Wrapf(err,
+					"listing cloudflare worker routes in zone %q was canceled or timed out; refusing to register routes "+
+						"without adoption, because the request is being torn down and a registration that never reaches "+
+						"the engine is planned as a delete", r.zone.Name)
+				r.log.Error(ctx.Context(), "%v", r.routesErr)
+				return
+			}
 			r.log.Warn(ctx.Context(),
-				"cannot list existing cloudflare worker routes in zone %q, so routes will be registered without adoption — "+
-					"a route left behind by an earlier destroy (they are retained on delete) will collide on create: %v",
+				"cannot list existing cloudflare worker routes in zone %q (lookup error, not a cancellation), so routes will be "+
+					"registered without adoption — a route left behind by an earlier destroy (they are retained on delete) "+
+					"will collide on create: %v",
 				r.zone.Name, err)
 			return
 		}
@@ -136,7 +161,31 @@ func (r *provisioner) liveRoutes(ctx *sdk.Context) map[string]liveRoute {
 		}
 		r.log.Debug(ctx.Context(), "zone %q holds %d existing worker route(s)", r.zone.Name, len(r.routes))
 	})
-	return r.routes
+	return r.routes, r.routesErr
+}
+
+// lookupAborted reports whether a route lookup failed because the call was
+// canceled or ran out of time, as opposed to Cloudflare answering with an
+// error. The error crosses the Pulumi engine as a gRPC status, and may arrive
+// flattened to text, so all three forms are checked.
+func lookupAborted(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if s, ok := status.FromError(err); ok {
+		switch s.Code() {
+		case codes.Canceled, codes.DeadlineExceeded:
+			return true
+		}
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "context canceled") ||
+		strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "code = Canceled") ||
+		strings.Contains(msg, "code = DeadlineExceeded")
 }
 
 // routeOptions returns the resource options for a WorkersRoute registration,
@@ -147,10 +196,16 @@ func (r *provisioner) liveRoutes(ctx *sdk.Context) map[string]liveRoute {
 // `route.Id` as the bare uuid (that is what Cloudflare's REST API returns), so
 // we construct the composite here, once, instead of threading the zone through
 // each caller.
-func (r *provisioner) routeOptions(ctx *sdk.Context, pattern, script string, base ...sdk.ResourceOption) []sdk.ResourceOption {
-	live, exists := r.liveRoutes(ctx)[pattern]
+//
+// It fails only when the route lookup was canceled or timed out (liveRoutes).
+func (r *provisioner) routeOptions(ctx *sdk.Context, pattern, script string, base ...sdk.ResourceOption) ([]sdk.ResourceOption, error) {
+	routes, err := r.liveRoutes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	live, exists := routes[pattern]
 	if !exists {
-		return base
+		return base, nil
 	}
 	if live.script != script {
 		r.log.Warn(ctx.Context(),
@@ -160,5 +215,5 @@ func (r *provisioner) routeOptions(ctx *sdk.Context, pattern, script string, bas
 	} else {
 		r.log.Info(ctx.Context(), "adopting existing worker route %q (id %s) instead of creating it", pattern, live.id)
 	}
-	return append(base, sdk.Import(sdk.ID(fmt.Sprintf("%s/%s", r.zone.ZoneId, live.id))))
+	return append(base, sdk.Import(sdk.ID(fmt.Sprintf("%s/%s", r.zone.ZoneId, live.id)))), nil
 }

@@ -34,6 +34,7 @@ type provisioner struct {
 	listRoutes routeLister
 	routesOnce sync.Once
 	routes     map[string]liveRoute
+	routesErr  error
 
 	legacy legacyClaims
 
@@ -271,6 +272,7 @@ func (r *provisioner) ProvisionDomainForEndpoint(ctx *sdk.Context, stack api.Sta
 		shadow := *r
 		shadow.zone = zone
 		shadow.routes = nil
+		shadow.routesErr = nil
 		shadow.routesOnce = sync.Once{}
 		shadow.listRoutes = providerRouteLister(r.provider)
 		effective = &shadow
@@ -321,11 +323,15 @@ func (r *provisioner) NewWorkerScript(ctx *sdk.Context, workerName string, hostN
 	// Future provider ID-shape changes bump the suffix once per migration.
 	routeName := fmt.Sprintf("%s-route-v2", ruleName)
 	routePattern := fmt.Sprintf("%s/*", hostName)
+	routeOpts, err := r.routeOptions(ctx, routePattern, workerName, sdk.Provider(r.provider), sdk.RetainOnDelete(true))
+	if err != nil {
+		return nil, errors.Wrapf(err, "worker route %q", routePattern)
+	}
 	workerRoute, err := cfImpl.NewWorkersRoute(ctx, routeName, &cfImpl.WorkersRouteArgs{
 		ZoneId:  sdk.String(r.zone.ZoneId),
 		Pattern: sdk.String(routePattern),
 		Script:  workerScript.ScriptName,
-	}, r.routeOptions(ctx, routePattern, workerName, sdk.Provider(r.provider), sdk.RetainOnDelete(true))...)
+	}, routeOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -562,11 +568,16 @@ async function handleRequest(origRequest) {
 	// override-header rule's route.
 	routeName := fmt.Sprintf("%s-route-v2", ruleName)
 	routePattern := fmt.Sprintf("%s/*", rule.FromHost)
+	routeOpts, err := r.routeOptions(ctx, routePattern, scriptName, sdk.Provider(r.provider), sdk.RetainOnDelete(true))
+	if err != nil {
+		r.log.Error(ctx.Context(), "failed to resolve worker route options: "+err.Error())
+		return nil, errors.Wrapf(err, "worker route %q", routePattern)
+	}
 	workerRoute, err := cfImpl.NewWorkersRoute(ctx, routeName, &cfImpl.WorkersRouteArgs{
 		ZoneId:  sdk.String(r.zone.ZoneId),
 		Pattern: sdk.String(routePattern),
 		Script:  workerScript.ScriptName,
-	}, r.routeOptions(ctx, routePattern, scriptName, sdk.Provider(r.provider), sdk.RetainOnDelete(true))...)
+	}, routeOpts...)
 	if err != nil {
 		return nil, err
 	}
